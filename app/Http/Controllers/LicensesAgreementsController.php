@@ -1,0 +1,532 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Spatie\Permission\Models\Role;
+use Spatie\Permission\Models\Permission;
+use App\Models\LicensesAgreements;
+use Illuminate\View\View;
+use Illuminate\Http\RedirectResponse;
+use Carbon\Carbon; 
+use Auth;
+use Session;
+use DB; 
+use Mail; 
+use Str;
+use DataTables;
+use Illuminate\Support\Facades\Storage;
+use App\Mail\ActivityAssignedMail;
+use App\Models\Clients;
+use App\Models\User;
+use App\Models\UseTypes;
+use App\Models\ClientCategory;
+use App\Models\ClientSubCategory;
+use App\Models\Budget;
+use App\Models\LicenseAttachment;
+use App\Models\LicenseComment;
+
+class LicensesAgreementsController extends Controller {
+
+    public function __construct() {
+        $this->middleware('permission:list-licenses-agreements|create-licenses-agreements|edit-licenses-agreements|delete-licenses-agreements', ['only' => ['index','show']]);
+        $this->middleware('permission:create-licenses-agreements', ['only' => ['create','store']]);
+        $this->middleware('permission:edit-licenses-agreements', ['only' => ['edit','update']]);
+        $this->middleware('permission:delete-licenses-agreements', ['only' => ['destroy']]);
+    }
+
+    public function index(Request $request): View {
+        $pageTitle = 'Licenses / Agreements';
+        return view('licenses_agreements.index', compact('pageTitle'));
+    }
+
+    public function getAjaxData(Request $request){
+        if ($request->ajax()) {
+            $data = LicensesAgreements::select(
+                'id', 'commercialID', 'commercialName', 'userType', 'licensedConcept',
+                'licensedEnvironment', 'startDate', 'endDate', 'monthlyValue', 'annualValue',
+                'status', 'created_at', 'created_by', 'billing_frequency', 'category', 'subcategory', 'origin'
+            );
+
+            // Advanced filters
+            if ($request->filled('frequencyFilter')) {
+                $data->where('billing_frequency', $request->frequencyFilter);
+            }
+            if ($request->filled('commercialNameFilter')) {
+                $data->where('commercialName', 'like', '%'.$request->commercialNameFilter.'%');
+            }
+            if ($request->filled('categoryFilter')) {
+                $data->where('category', 'like', '%'.$request->categoryFilter.'%');
+            }
+            if ($request->filled('subcategoryFilter')) {
+                $data->where('subcategory', 'like', '%'.$request->subcategoryFilter.'%');
+            }
+            if ($request->filled('conceptFilter')) {
+                $data->where('licensedConcept', 'like', '%'.$request->conceptFilter.'%');
+            }
+            if ($request->filled('environmentFilter')) {
+                $val = (string)$request->environmentFilter;
+                $data->where(function ($q) use ($val) {
+                    $q->whereJsonContains('licensedEnvironment', $val)
+                      ->orWhere('licensedEnvironment', $val)
+                      ->orWhereRaw('JSON_VALID(licensedEnvironment) AND JSON_CONTAINS(licensedEnvironment, JSON_QUOTE(?))', [$val]);
+                });
+            }
+            if ($request->filled('originFilter')) {
+                $data->where('origin', $request->originFilter);
+            }
+            if ($request->filled('statusFilter')) {
+                $data->where('status', $request->statusFilter);
+            }
+
+            return DataTables::of($data)
+                ->addIndexColumn()
+                ->addColumn('created_at', function ($row) {
+                    return !empty($row->created_at) ? date('d-m-Y', strtotime($row->created_at)) : null;
+                })
+                ->addColumn('startDate', function ($row) {
+                    return !empty($row->startDate) ? date('d-m-Y', strtotime($row->startDate)) : 'N/A';
+                })
+                ->addColumn('endDate', function ($row) {
+                    return !empty($row->endDate) ? date('d-m-Y', strtotime($row->endDate)) : 'N/A';
+                })
+                ->addColumn('commercialName', function ($row) {
+                    return $row->commercialName ?: 'N/A';
+                })
+                ->addColumn('category', function ($row) {
+                    return $row->category ?: 'N/A';
+                })
+                ->addColumn('subcategory', function ($row) {
+                    return $row->subcategory ?: 'N/A';
+                })
+                ->addColumn('status', function ($row) {
+                    if ($row->status == 1) {
+                        return '<span class="badge bg-success">Active</span>';
+                    } elseif ($row->status == 2) {
+                        return '<span class="badge bg-danger">Canceled</span>';
+                    } elseif ($row->status == 3) {
+                        return '<span class="badge bg-warning">Suspended</span>';
+                    } elseif ($row->status == 4) {
+                        return '<span class="badge bg-secondary">Expired</span>';
+                    } else {
+                        return 'N/A';
+                    }
+                })
+                ->addColumn('billing_frequency', function ($row) {
+                    if ($row->billing_frequency == 'Monthly' || $row->billing_frequency == 1) return 'Monthly';
+                    if ($row->billing_frequency == 'Quarterly' || $row->billing_frequency == 2) return 'Quarterly';
+                    if ($row->billing_frequency == 'Annual' || $row->billing_frequency == 3) return 'Annual';
+                    if ($row->billing_frequency == 'One-Time Payment' || $row->billing_frequency == 4) return 'One-Time Payment';
+                    return $row->billing_frequency ?: 'N/A';
+                })
+                ->addColumn('licensedConcept', function ($row) {
+                    return $row->licensedConcept ?: 'N/A';
+                })
+                ->addColumn('annualValue', function ($row) {
+                    return '$ ' . $row->annualValue ?: 'N/A';
+                })
+                ->addColumn('licensedEnvironment', function ($row) {
+                    if (empty($row->licensedEnvironment)) return 'N/A';
+
+                    $environments = [
+                        1 => 'Musical Ambience',
+                        2 => 'Public Establishments',
+                        3 => 'Public Events',
+                        4 => 'Broadcasting',
+                        5 => 'WebCasting',
+                        6 => 'SimulCasting',
+                        7 => 'Subscription TV Operators',
+                        8 => 'Social Networks'
+                    ];
+
+                    $vals = is_array($row->licensedEnvironment) ? $row->licensedEnvironment : [];
+                    $labels = [];
+                    foreach ($vals as $id) {
+                        $key = (int)$id;
+                        if (isset($environments[$key])) {
+                            $labels[] = $environments[$key];
+                        }
+                    }
+                    return $labels ? implode(', ', $labels) : 'N/A';
+                })
+                ->addColumn('origin', function ($row) {
+                    $origins = [
+                        'License' => 'License',
+                        'Transaction' => 'Transaction',
+                        'Conciliation' => 'Conciliation',
+                        'Sentences' => 'Sentences'
+                    ];
+                    return $origins[$row->origin] ?? 'N/A';
+                })
+                ->addColumn('action', function ($row) {
+                    $dataId = $row->id;
+                    $viewRoute = route("licenses-agreements.view", $row->id);
+                    $editRoute = route("licenses-agreements.edit", $row->id);
+                    $buttons = '';
+                    $buttons .= ' <a href="'. $editRoute .'" class="btn btn-soft-primary btn-sm" data-bs-toggle="tooltip" data-bs-placement="top" title="Edit">
+                        <iconify-icon icon="solar:pen-new-square-linear" class="align-middle fs-18"></iconify-icon>
+                      </a>
+                      <a href="' . $viewRoute . '" class="btn btn-soft-primary btn-sm" title="View" data-bs-toggle="tooltip" data-bs-placement="top">
+                            <iconify-icon icon="solar:eye-bold" class="align-middle fs-18"></iconify-icon>
+                        </a>
+                      <a href="javascript:void(0)" class="btn btn-soft-danger btn-sm" onclick="deleteActivity('.$dataId.')" data-bs-toggle="tooltip" data-bs-placement="top" title="Delete">
+                        <iconify-icon icon="solar:trash-bin-trash-bold" class="align-middle fs-18"></iconify-icon>
+                      </a>';
+
+                    return $buttons;
+                })
+                ->rawColumns(['action', 'created_at', 'licensedConcept', 'commercialName', 'startDate', 'endDate', 'licensedEnvironment', 'status', 'billing_frequency', 'origin', 'category', 'subcategory', 'annualValue'])
+                ->make(true);
+        }
+        return response()->json(['error' => 'Unauthorized'], 403);
+    }
+
+    public function create() {
+        $pageTitle = 'Add Licenses / Agreements';
+        $clients = Clients::where('client_status', 1)->get();
+        return view('licenses_agreements.create', compact('clients', 'pageTitle'));
+    }
+
+    public function getUserType($clientId) {
+        $client = Clients::find($clientId);
+        $useTypes = UseTypes::where('id', $client->useTypes)->first();
+        $useTypesVal = $useTypes->use_types_name ?? '';
+
+        $category = ClientCategory::where('id', $client->categoryID)->first();
+        $categoryVal = $category->category_name ?? '';
+
+        $subcategory = ClientSubCategory::where('id', $client->subcategoryID)->first();
+        $subcategoryVal = $subcategory->subcategory_name ?? '';
+
+        return response()->json([
+            'userType' => $useTypesVal,
+            'categoryVal' => $categoryVal,
+            'subcategoryVal' => $subcategoryVal,
+        ]);
+    }
+
+    public function store(Request $request) {
+        $userID = Auth::user()->id;
+
+        $request->validate([
+            'commercialName'      => 'required',
+            'category'            => 'required',
+            'subcategory'         => 'required',
+            'licensedConcept'     => 'required',
+            'licensedEnvironment' => 'required',
+            'startDate'           => 'required|date',
+            'endDate'             => 'required|date|after:startDate',
+            'billing_frequency'   => 'required',
+            'begin_month'         => 'required|integer|min:1|max:12',
+            'begin_year'          => 'required|integer|min:2000|max:2100',
+            'attachments.*'       => 'nullable|file|max:10240', // 10MB max per file
+        ]);
+        
+        $clientName = Clients::where('id', $request->commercialName)->first();
+
+        // $vatPercent = $request->vat;
+        // $vatAmount  = $request->monthlyValue * ($vatPercent / 100);
+        // $total      = $request->monthlyValue + $vatAmount;
+
+        $monthlyValue = $this->parseCurrencyValue($request->monthlyValue);
+        $annualValue  = $this->parseCurrencyValue($request->annualValue);
+
+        // Dates
+        $start = Carbon::create($request->begin_year, $request->begin_month, 1);
+        $end   = Carbon::create(
+            $request->finish_year ?? $request->begin_year,
+            $request->finish_month ?? $request->begin_month,
+            1
+        );
+
+        // Months count
+        $monthsTotal = $start->diffInMonths($end) + 1;
+
+        // Monthly calculation
+        $subTotal = $monthlyValue ?: ($annualValue ? round($annualValue / $monthsTotal, 2) : 0);
+        $vatPercent = $request->vat;
+        $vatAmount  = $subTotal * ($vatPercent / 100);
+        $total      = $subTotal + $vatAmount;
+
+        $licenses = new LicensesAgreements();
+        $licenses->commercialID  = $request->commercialName;
+        $licenses->commercialName  = $clientName->commercialName ?? '';
+        $licenses->userType  = $request->licensedConcept;
+        $licenses->created_by     = $userID;
+        $licenses->licensedConcept = $request->licensedConcept;
+        $licenses->licensedEnvironment = array_map('strval', (array) $request->licensedEnvironment);
+        $licenses->startDate = $request->startDate;
+        $licenses->endDate   = $request->endDate;
+        $licenses->billing_frequency = $request->billing_frequency;
+        $licenses->begin_month = $request->begin_month;
+        $licenses->begin_year  = $request->begin_year;
+        $licenses->finish_month = $request->finish_month;
+        $licenses->finish_year  = $request->finish_year;
+        $licenses->monthlyValue = $request->monthlyValue;
+        $licenses->annualValue  = $request->annualValue;
+        $licenses->status       = $request->status;
+        $licenses->category     = $request->category;
+        $licenses->subcategory  = $request->subcategory;
+        $licenses->origin       = $request->origin;
+        $licenses->vat  = $request->vat;
+        $licenses->month_total_value  = $total;
+
+        if ($licenses->save()) {
+            if ($request->hasFile('attachments')) {
+                $this->saveAttachments($request->file('attachments'), $request->attachment_descriptions ?? [], $licenses->id, $userID);
+            }
+            $this->autoCreateBudget($licenses, $clientName, $userID);
+            return redirect()->route('licenses-agreements')->with('success', 'Licenses / Agreements is added successfully.');
+        }
+        return redirect()->back()->with('error', 'Something went wrong!');
+    }
+
+    private function autoCreateBudget($license, $client, $userID) {
+        // Parse values
+        $monthlyValue = $this->parseCurrencyValue($license->monthlyValue);
+        $annualValue  = $this->parseCurrencyValue($license->annualValue);
+
+        // Dates
+        $start = Carbon::create($license->begin_year, $license->begin_month, 1);
+        $end   = Carbon::create(
+            $license->finish_year ?? $license->begin_year,
+            $license->finish_month ?? $license->begin_month,
+            1
+        );
+
+        // Months count
+        $monthsTotal = $start->diffInMonths($end) + 1;
+
+        // Monthly calculation
+        $subTotal = $monthlyValue ?: ($annualValue ? round($annualValue / $monthsTotal, 2) : 0);
+        $vatPercent = isset($license->vat) ? $license->vat : 12;
+        $vatAmount  = $subTotal * ($vatPercent / 100);
+        $total      = $subTotal + $vatAmount;
+
+        // Licensed environment text
+        $licensedEnvironment = '';
+        if (!empty($license->licensedEnvironment)) {
+            $environments = [
+                1 => 'Musical Ambience',
+                2 => 'Public Establishments',
+                3 => 'Public Events',
+                4 => 'Broadcasting',
+                5 => 'WebCasting',
+                6 => 'SimulCasting',
+                7 => 'Subscription TV Operators',
+                8 => 'Social Networks'
+            ];
+
+            $envs = is_array($license->licensedEnvironment)
+                ? $license->licensedEnvironment
+                : [$license->licensedEnvironment];
+
+            $licensedEnvironment = implode(', ', array_map(
+                fn($id) => $environments[$id] ?? '',
+                $envs
+            ));
+        }
+
+        /* ===============================
+           🔥 CREATE BUDGET PER MONTH 🔥
+        ================================ */
+        while ($start <= $end) {
+
+            $budget = new Budget();
+            $budget->commercialID   = $license->commercialID;
+            $budget->commercialName = $license->commercialName;
+            $budget->user_type      = $license->userType;
+            $budget->company        = $client->legalName ?? '';
+            $budget->created_by     = $userID;
+
+            // License info
+            $budget->licensedEnvironment = $licensedEnvironment;
+            $budget->category            = $license->category;
+            $budget->subcategory         = $license->subcategory;
+            $budget->licensedConcept     = $license->userType;
+
+            // Period info
+            $budget->billing_frequency = $license->billing_frequency;
+            $budget->begin_month       = $license->begin_month;
+            $budget->begin_year        = $license->begin_year;
+            $budget->finish_month      = $license->finish_month;
+            $budget->finish_year       = $license->finish_year;
+
+            // 🔥 CURRENT MONTH
+            $budget->budget_month = $start->month;
+            $budget->budget_year  = $start->year;
+
+            // Financials
+            $budget->annual_value  = $annualValue;
+            $budget->monthly_value = $subTotal;
+            $budget->total_months  = $monthsTotal;
+            $budget->subTotal      = $subTotal;
+            $budget->vat           = $vatPercent;
+            $budget->total         = $total;
+
+            // Status
+            $budget->condition = 2; // New Agreement
+            $budget->status    = 1; // Pending
+            $budget->concept   = 'Auto-generated from License';
+
+            $budget->save();
+            $start->addMonth();
+        }
+    }
+
+
+    private function parseCurrencyValue($value) {
+        if (empty($value)) return 0;
+        $value = preg_replace('/[^0-9,.]/', '', $value);
+        if (strpos($value, ',') !== false && strpos($value, '.') !== false) {
+            $value = str_replace('.', '', $value);
+            $value = str_replace(',', '.', $value);
+        } elseif (strpos($value, ',') !== false) {
+            $value = str_replace(',', '.', $value);
+        }
+        return (float) $value;
+    }
+
+    public function edit(Request $request, $id) {
+        $pageTitle = 'Edit Licenses / Agreements';
+        $clients = Clients::where('client_status', 1)->get();
+        $licenses = LicensesAgreements::findOrFail($id);
+        return view('licenses_agreements.edit', compact('licenses', 'clients', 'pageTitle'));
+    }
+
+    public function view(Request $request, $id) {
+        $pageTitle = 'View Licenses / Agreements';
+        $clients = Clients::where('client_status', 1)->get();
+        $licensesAgreements = LicensesAgreements::with('user')->findOrFail($id);
+        $licensesID = $id;
+        $licensesComments = LicenseComment::where('license_id', $id)->get();
+        return view('licenses_agreements.view', compact('licensesAgreements', 'clients', 'pageTitle', 'licensesID', 'licensesComments'));
+    }
+
+    public function update(Request $request, $id) {
+        $userID = Auth::user()->id;
+
+        $request->validate([
+            'commercialName'      => 'required',
+            'licensedConcept'     => 'required',
+            'licensedEnvironment' => 'required',
+            'startDate'           => 'required|date',
+            'endDate'             => 'required|date|after:startDate',
+        ]);
+        
+        $clientName = Clients::where('id', $request->commercialName)->first();
+        $licenses = LicensesAgreements::where('id', $id)->firstOrFail();
+
+        $licenses->commercialID    = $request->commercialName;
+        $licenses->commercialName  = $clientName->commercialName ?? '';
+        $licenses->userType        = $request->userType;
+        $licenses->created_by      = $userID;
+        $licenses->licensedConcept = $request->licensedConcept;
+
+        $licenses->licensedEnvironment = array_map('strval', (array) $request->licensedEnvironment);
+
+        $licenses->startDate = $request->startDate;
+        $licenses->endDate   = $request->endDate;
+
+        $licenses->billing_frequency = $request->billing_frequency;
+        $licenses->begin_month = $request->begin_month;
+        $licenses->begin_year  = $request->begin_year;
+        $licenses->finish_month = $request->finish_month;
+        $licenses->finish_year  = $request->finish_year;
+
+        $licenses->monthlyValue = $request->monthlyValue;
+        $licenses->annualValue  = $request->annualValue;
+        $licenses->status       = $request->status;
+        $licenses->category     = $request->category;
+        $licenses->subcategory  = $request->subcategory;
+        $licenses->origin       = $request->origin;
+
+        if ($licenses->save()) {
+            if ($request->hasFile('attachments')) {
+                $this->saveAttachments($request->file('attachments'), $request->attachment_descriptions ?? [], $licenses->id, $userID);
+            }
+            return redirect()->route('licenses-agreements')->with('success', 'Licenses / Agreements is updated successfully.');
+        }
+        return redirect()->back()->with('error', 'Something went wrong!');
+    }
+
+    public function destroy(Request $request, $id) {
+        $licenses = LicensesAgreements::find($id);
+        if (!$licenses) {
+            return response()->json(['error' => 'Record not found!'], 404);
+        }
+        $licenses->delete();
+        return response()->json(['success' => 'Licenses / Agreements deleted successfully!']);
+    }
+
+    public function deleteAttachment(Request $request, $id) {
+        $attachment = LicenseAttachment::findOrFail($id);
+        if (Storage::disk('public')->exists($attachment->file_path)) {
+            Storage::disk('public')->delete($attachment->file_path);
+        }
+        $attachment->delete();
+        return response()->json(['success' => 'Attachment deleted successfully!']);
+    }
+
+    public function downloadAttachment($id) {
+        $attachment = LicenseAttachment::findOrFail($id);
+        $filePath = storage_path('app/public/' . $attachment->file_path);
+        
+        if (!file_exists($filePath)) {
+            abort(404, 'File not found');
+        }
+        return response()->download($filePath, $attachment->original_name);
+    }
+
+    private function saveAttachments($files, $descriptions, $licenseId, $userId) {
+        foreach ($files as $index => $file) {
+            if ($file && $file->isValid()) {
+                $originalName = $file->getClientOriginalName();
+                $fileName = time() . '_' . Str::random(10) . '.' . $file->getClientOriginalExtension();
+                $filePath = $file->storeAs('licenses/attachments', $fileName, 'public');
+                LicenseAttachment::create([
+                    'license_id' => $licenseId,
+                    'original_name' => $originalName,
+                    'file_name' => $fileName,
+                    'file_path' => $filePath,
+                    'file_type' => $file->getClientMimeType(),
+                    'file_size' => round($file->getSize() / 1024), // Convert to KB
+                    'description' => $descriptions[$index] ?? null,
+                    'uploaded_by' => $userId,
+                ]);
+            }
+        }
+    }
+
+    public function licensesCommentStore(Request $request) {
+        $userId = Auth::id();
+        $request->validate([
+            'lic_comment'  => 'required|string',
+        ]);
+
+        $licenseComment = new LicenseComment();
+        $licenseComment->license_id = $request->licensesID;
+        $licenseComment->lic_comment = $request->lic_comment;
+        $licenseComment->user_id = $userId;
+        if ($licenseComment->save()) {
+            return response()->json([
+                'success' => true,
+                'message' => 'Comment added successfully!',
+            ], 201);
+        } else {
+            return response()->json([
+                'success' => false,
+                'message' => 'Something went wrong!',
+            ], 500);
+        }
+    }
+
+    public function licensesCommentDelete(Request $request, $id){
+        $licenseComment = LicenseComment::find($id);
+        if (!$licenseComment) {
+            return response()->json(['error' => 'Record not found!'], 404);
+        }
+        $licenseComment->delete();
+        return response()->json(['success' => 'Comment deleted successfully!']);
+    }
+}
